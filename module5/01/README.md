@@ -44,7 +44,7 @@ Cleaning up module.
 Для сборки модуля необходимо перейти в директорию проекта:
 
 ```bash
-cd HelloWorldModule
+cd EltexPractice/module5/01
 ```
 
 Затем выполнить команду:
