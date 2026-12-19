@@ -28,26 +28,46 @@ static atomic_t already_open = ATOMIC_INIT(CDEV_NOT_USED);
 static char msg[BUF_LEN]; // Сообщение устройства, которое будет передано, когда спросят
 static struct class *cls; 
 static struct file_operations chardev_fops = { 
+    .owner = THIS_MODULE,
     .read = device_read, 
     .write = device_write, 
     .open = device_open, 
     .release = device_release
 }; 
  
-static int __init chardev_init(void) { 
-    major = register_chrdev(0, DEVICE_NAME, &chardev_fops); 
- 
-    if (major < 0) { 
-        pr_alert("%s: Регистрация символьного устройства не удалась с ошибкой %d\n", DEVICE_NAME, major); 
-        return major; 
-    } 
-    pr_info("%s: Модуль включен. Получен старший номер устройства %d.\n", DEVICE_NAME, major); 
- 
-    cls = class_create(DEVICE_NAME); 
-    device_create(cls, NULL, MKDEV(major, 0), NULL, DEVICE_NAME); 
-    pr_info("%s: Устройство создано в /dev/%s\n", DEVICE_NAME, DEVICE_NAME); 
-    return SUCCESS; 
-} 
+static int __init chardev_init(void)
+{
+    int ret;
+    struct device *dev;
+
+    major = register_chrdev(0, DEVICE_NAME, &chardev_fops);
+    if (major < 0) {
+        pr_alert("%s: Регистрация символьного устройства не удалась с ошибкой %d\n", DEVICE_NAME, major);
+        return major;
+    }
+    pr_info("%s: Модуль включен. Получен старший номер устройства %d.\n", DEVICE_NAME, major);
+
+    cls = class_create(DEVICE_NAME);
+    if (IS_ERR(cls)) {
+        ret = PTR_ERR(cls);
+        pr_alert("%s: Не удалось создать класс устройства (ошибка %d)\n", DEVICE_NAME, ret);
+        unregister_chrdev(major, DEVICE_NAME);
+        return ret;
+    }
+
+    dev = device_create(cls, NULL, MKDEV(major, 0), NULL, DEVICE_NAME);
+    if (IS_ERR(dev)) {
+        ret = PTR_ERR(dev);
+        pr_alert("%s: Не удалось создать устройство в /dev (ошибка %d)\n", DEVICE_NAME, ret);
+        class_destroy(cls);
+        unregister_chrdev(major, DEVICE_NAME);
+        return ret;
+    }
+
+    pr_info("%s: Устройство создано в /dev/%s\n", DEVICE_NAME, DEVICE_NAME);
+    return SUCCESS;
+}
+
  
 static void __exit chardev_exit(void){ 
     device_destroy(cls, MKDEV(major, 0)); 
@@ -60,75 +80,65 @@ static void __exit chardev_exit(void){
  
 // Методы
 // Вызывается, когда процесс пытается открыть файл устройства
-static int device_open(struct inode *inode, struct file *file){ 
+static int device_open(struct inode *inode, struct file *file)
+{ 
     if (atomic_cmpxchg(&already_open, CDEV_NOT_USED, CDEV_EXCLUSIVE_OPEN)) 
         return -EBUSY; 
  
-    try_module_get(THIS_MODULE); 
-    
     pr_info("%s: файл устройства открыт\n", DEVICE_NAME);
-    
     return SUCCESS; 
-} 
+}
 
 // Вызывается, когда процесс закрывает файл устройства
-static int device_release(struct inode *inode, struct file *file){ 
+static int device_release(struct inode *inode, struct file *file)
+{ 
     atomic_set(&already_open, CDEV_NOT_USED);
-    
-    // Декремент счётчика использования
-    module_put(THIS_MODULE); 
-    
     pr_info("%s: файл устройства закрыт\n", DEVICE_NAME);
-    
     return SUCCESS; 
-} 
+}
  
  // Вызывается, когда процесс, который уже открыл файл устройства, пытается прочитать оттуда
-static ssize_t device_read(struct file *filp,
-                           char __user *buffer,
-                           size_t length,
-                           loff_t *offset) {
-    size_t bytes_read = 0; 
-    const char *msg_ptr = msg; 
-    if (!*(msg_ptr + *offset)) {
-        *offset = 0;
-        return 0;
-    } 
-    msg_ptr += *offset; 
+static ssize_t device_read(struct file *filp, char __user *buffer,
+                           size_t length, loff_t *offset)
+{
+    size_t msg_len = strlen(msg);
+    size_t bytes_to_read;
 
-    while (length && *msg_ptr) { 
-        put_user(*(msg_ptr++), buffer++); 
-        length--; 
-        bytes_read++; 
-    } 
-    *offset += bytes_read; 
-    
-    pr_info("%s: прочитано %zu байт\n", DEVICE_NAME, bytes_read);
-    
-    return bytes_read; 
-} 
+    if (*offset < 0 || *offset >= msg_len)
+        return 0;
+
+    bytes_to_read = min(length, msg_len - (size_t)*offset);
+
+    if (copy_to_user(buffer, msg + *offset, bytes_to_read) != 0)
+        return -EFAULT;
+
+    *offset += bytes_to_read;
+    pr_info("%s: прочитано %zu байт\n", DEVICE_NAME, bytes_to_read);
+
+    return bytes_to_read; 
+}
   
 // Вызывается, когда процесс пишет в файл устройства
 static ssize_t device_write(struct file *filp, const char __user *buff, 
-                            size_t len, loff_t *off) { 
-    size_t bytes_to_write;
+                            size_t len, loff_t *off)
+{ 
+    // Защита от переполнения
+    if (len >= BUF_LEN) {
+        pr_warn("%s: сообщение слишком длинное (макс %d байт)\n", DEVICE_NAME, BUF_LEN - 1);
+        return -EINVAL;
+    }
 
     memset(msg, 0, BUF_LEN);
 
-    bytes_to_write = (len < BUF_LEN - 1) ? len : (BUF_LEN - 1);
-
-    if (copy_from_user(msg, buff, bytes_to_write) != 0) {
+    if (copy_from_user(msg, buff, len) != 0)
         return -EFAULT;
-    }
 
-    msg[bytes_to_write] = '\0';
+    msg[len] = '\0';
+    pr_info("%s: записано %zu байт\n", DEVICE_NAME, len);
 
-    pr_info("%s: записано %zu байт\n", DEVICE_NAME, bytes_to_write);
+    return len; 
+}
 
-    return bytes_to_write; 
-} 
-
- 
 module_init(chardev_init); 
 module_exit(chardev_exit); 
 MODULE_LICENSE("GPL");
